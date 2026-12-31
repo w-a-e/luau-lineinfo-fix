@@ -27,6 +27,7 @@ LUAU_FASTFLAG(LuauCodegenTypeofVersionTracking)
 LUAU_FASTINT(LuauCodeGenMinLinearBlockPath)
 LUAU_FASTFLAG(LuauCodegenNoCondFallbacks)
 LUAU_FASTFLAG(LuauCodegenFastcallArgumentLiveness)
+LUAU_FASTFLAG(LuauCompileStringKeyTemplates)
 
 #define ensureVectorSize3() \
     if constexpr (LUA_VECTOR_SIZE != 3) \
@@ -7523,6 +7524,7 @@ _ = # l0
 
 TEST_CASE_FIXTURE(LoweringFixture, "FuzzTest32")
 {
+    ScopedFastFlag luauCompileStringKeyTemplates{FFlag::LuauCompileStringKeyTemplates, false};
     ScopedFastFlag luauCodegenFastcallArgumentLiveness{FFlag::LuauCodegenFastcallArgumentLiveness, true};
     ScopedFastFlag luauCodegenNoCondFallbacks{FFlag::LuauCodegenNoCondFallbacks, true};
     ScopedFastFlag luauCodegenMaterializingInvalidation{FFlag::LuauCodegenMaterializingInvalidation, true};

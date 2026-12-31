@@ -34,6 +34,8 @@ LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAG(LuauCompileConstantRecordFix)
 LUAU_FASTFLAG(LuauCompileConstantModelIife)
 LUAU_FASTFLAG(LuauCompileTableFoldConditionLocals)
+LUAU_FASTFLAG(LuauCompileStringKeyTemplates)
+LUAU_FASTFLAG(LuauCompileSequentialTableIndices)
 
 using namespace Luau;
 
@@ -869,6 +871,43 @@ RETURN R0 3
 )");
 }
 
+TEST_CASE("TableLiteralsStringKeys")
+{
+    ScopedFastFlag luauCompileStringKeyTemplates{FFlag::LuauCompileStringKeyTemplates, true};
+
+    CHECK_EQ(compileFunction0("return {['a']=1,['b']=2}"), compileFunction0("return {a=1,b=2}"));
+    CHECK_EQ(compileFunction0("return {['a']={x=f()},['b']={y=g()}}"), compileFunction0("return {a={x=f()},b={y=g()}}"));
+    CHECK_EQ(compileFunction0("return {a=false,['b']=f()}"), compileFunction0("return {a=false,b=f()}"));
+
+    CHECK(compileFunction0("return {['a']=1,[k]=2}").find("NEWTABLE") != std::string::npos);
+    CHECK(compileFunction0("return {['a']=1,[1]=2}").find("NEWTABLE") != std::string::npos);
+    CHECK(compileFunction0("return {['a']=1,['a']=2}").find("NEWTABLE") != std::string::npos);
+    CHECK(compileFunction0("return {['a']=f(),['b']=2}").find("NEWTABLE") != std::string::npos);
+}
+
+TEST_CASE("TableLiteralsSequentialIndices")
+{
+    ScopedFastFlag luauCompileSequentialTableIndices{FFlag::LuauCompileSequentialTableIndices, true};
+
+    CHECK_EQ(compileFunction0("return {[1]=1,[2]=2,[3]=3}"), compileFunction0("return {1,2,3}"));
+    CHECK_EQ(compileFunction0("local a, b = 1, 2; return {[a]=42,[b]=0}"), compileFunction0("return {42,0}"));
+    CHECK_EQ(compileFunction0("return {[1]=f(),[2]=g()}"), compileFunction0("return {f(),(g())}"));
+    CHECK_EQ(compileFunction0("return {[1]=1,[2]=...}"), compileFunction0("return {1,(...)}"));
+    CHECK_EQ(compileFunction0("return {[1]={1},[2]={2}}"), compileFunction0("return {{1},{2}}"));
+
+    std::string source = "return {";
+    for (int i = 1; i <= 17; ++i)
+        source += "[" + std::to_string(i) + "]=1,";
+    CHECK_EQ(compileFunction0((source + "}").c_str()), compileFunction0(("return {" + rep("1,", 17) + "}").c_str()));
+
+    CHECK(compileFunction0("return {[1]=1,[3]=3}").find("SETLIST") == std::string::npos);
+    CHECK(compileFunction0("return {[1]=1,[2]=2,a=3}").find("SETLIST") == std::string::npos);
+    CHECK(compileFunction0("local a, b = ...; return {[1]=a,[2]=b}").find("SETLIST") == std::string::npos);
+
+    CHECK_NOTHROW(compileFunction0(("return " + rep("{[1]=1,[2]=", 130) + "false" + rep("}", 130)).c_str()));
+    CHECK_NOTHROW(compileFunction0(("return {[1]=1,[2]=f(" + rep("1,", 252) + "1)}").c_str()));
+}
+
 TEST_CASE("TableLiteralsNumberIndex")
 {
     // tables with [x] compile to SETTABLEN if the index is short
@@ -887,8 +926,11 @@ SETTABLE R2 R0 R1
 RETURN R0 1
 )");
 
-    // tables with [x] where x is sequential compile to correctly sized array + SETTABLEN
-    CHECK_EQ("\n" + compileFunction0("return {[1] = 1, [2] = 2}"), R"(
+    {
+        ScopedFastFlag luauCompileSequentialTableIndices{FFlag::LuauCompileSequentialTableIndices, false};
+
+        // tables with [x] where x is sequential compile to correctly sized array + SETTABLEN
+        CHECK_EQ("\n" + compileFunction0("return {[1] = 1, [2] = 2}"), R"(
 NEWTABLE R0 0 2
 LOADN R1 1
 SETTABLEN R1 R0 1
@@ -896,6 +938,7 @@ LOADN R1 2
 SETTABLEN R1 R0 2
 RETURN R0 1
 )");
+    }
 
     // when index chain starts with 0, or isn't sequential, we disable the optimization
     CHECK_EQ("\n" + compileFunction0("return {[0] = 0, [1] = 1, [2] = 2, [42] = 42}"), R"(
@@ -1051,6 +1094,8 @@ SETTABLEKS R1 R0 K1 ['value']
 RETURN R0 1
 )"
     );
+
+    ScopedFastFlag luauCompileSequentialTableIndices{FFlag::LuauCompileSequentialTableIndices, false};
 
     // validate that we use SETTABLEN for constant variable keys *and* that we predict array size
     CHECK_EQ(
@@ -3581,6 +3626,8 @@ RETURN R0 -1
 
 TEST_CASE("DebugLineInfo")
 {
+    ScopedFastFlag luauCompileStringKeyTemplates{FFlag::LuauCompileStringKeyTemplates, false};
+
     Luau::BytecodeBuilder bcb;
     bcb.setDumpFlags(Luau::BytecodeBuilder::Dump_Code | Luau::BytecodeBuilder::Dump_Lines);
     Luau::compileOrThrow(bcb, R"(
@@ -3862,6 +3909,8 @@ a
 
 TEST_CASE("DebugSource")
 {
+    ScopedFastFlag luauCompileStringKeyTemplates{FFlag::LuauCompileStringKeyTemplates, false};
+
     const char* source = R"(
 local kSelectedBiomes = {
     ['Mountains'] = true,
@@ -9281,6 +9330,8 @@ RETURN R0 0
 
 TEST_CASE("InlineTableFunction")
 {
+    ScopedFastFlag luauCompileStringKeyTemplates{FFlag::LuauCompileStringKeyTemplates, false};
+
     CHECK_EQ(
         "\n" + compileFunction(
                    R"(
@@ -13492,6 +13543,8 @@ RETURN R1 1
 
 TEST_CASE("FoldConstTableProps")
 {
+    ScopedFastFlag luauCompileStringKeyTemplates{FFlag::LuauCompileStringKeyTemplates, false};
+
     CHECK_EQ(
         "\n" + compileFunction(
                    R"(

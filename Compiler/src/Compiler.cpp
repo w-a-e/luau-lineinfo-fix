@@ -44,6 +44,8 @@ LUAU_FASTFLAG(DebugLuauTryCatchSyntax)
 LUAU_FASTFLAGVARIABLE(LuauCompileRequireNoInline)
 LUAU_FASTFLAG(LuauCompileConstantRecordFix)
 LUAU_FASTFLAG(LuauCompileNoOverflows)
+LUAU_FASTFLAGVARIABLE(LuauCompileStringKeyTemplates)
+LUAU_FASTFLAGVARIABLE(LuauCompileSequentialTableIndices)
 
 namespace Luau
 {
@@ -2895,6 +2897,47 @@ struct Compiler
         return hashSize == 0 ? 0 : uint8_t(hashSizeLog2 + 1);
     }
 
+    bool canBatchTableValues(AstExprTable* expr, unsigned int chunkSize)
+    {
+        if (regTop + chunkSize > kMaxRegisterCount)
+            return false;
+
+        auto simple = [this](AstExpr* value)
+        {
+            return isConstant(value) || value->is<AstExprLocal>() || value->is<AstExprGlobal>() || value->is<AstExprVarargs>() ||
+                   value->is<AstExprFunction>();
+        };
+
+        for (size_t i = 0; i < expr->items.size; ++i)
+        {
+            AstExpr* value = expr->items.data[i].value;
+            if (getExprLocalReg(value) >= 0)
+                return false;
+
+            // Only the first value in a chunk has the original register budget.
+            if (i % chunkSize == 0 || simple(value))
+                continue;
+
+            if (AstExprCall* call = value->as<AstExprCall>();
+                call && !call->self && simple(call->func) && regTop + chunkSize + call->args.size <= kMaxRegisterCount)
+            {
+                for (AstExpr* arg : call->args)
+                    if (!isConstant(arg) && !arg->is<AstExprLocal>())
+                        return false;
+            }
+            else if (AstExprTable* table = value->as<AstExprTable>(); table && regTop + chunkSize + table->items.size <= kMaxRegisterCount)
+            {
+                for (const AstExprTable::Item& item : table->items)
+                    if (item.kind == AstExprTable::Item::Kind::General || !simple(item.value))
+                        return false;
+            }
+            else
+                return false;
+        }
+
+        return true;
+    }
+
     void compileExprTable(AstExprTable* expr, uint8_t target, bool targetTemp, uint8_t constructReg)
     {
         // Optimization: if the table is empty, we can compute it directly into the target
@@ -2923,6 +2966,9 @@ struct Compiler
             recordSize += (item.kind == AstExprTable::Item::Kind::Record);
         }
 
+        bool stringKeys = FFlag::LuauCompileStringKeyTemplates && constructReg == kInvalidReg && hashSize != recordSize &&
+                          hashSize <= BytecodeBuilder::TableShape::kMaxLength;
+
         // Optimization: allocate sequential explicitly specified numeric indices ([1]) as arrays
         if (arraySize == 0 && hashSize > 0)
         {
@@ -2934,6 +2980,15 @@ struct Compiler
                 const Constant* ckey = constants.find(item.key);
 
                 indexSize += (ckey && ckey->type == Constant::Type_Number && ckey->valueNumber == double(indexSize + 1));
+
+                if (stringKeys)
+                {
+                    // A nil value can free a hash slot for a later key and change iteration order.
+                    const Constant* value = constants.find(item.value);
+                    stringKeys = item.key->is<AstExprConstantString>() &&
+                                 (i + 1 == expr->items.size || item.value->is<AstExprTable>() || item.value->is<AstExprFunction>() ||
+                                  (value && value->type != Constant::Type_Unknown && value->type != Constant::Type_Nil));
+                }
             }
 
             // we only perform the optimization if we don't have any other []-keys
@@ -2956,15 +3011,12 @@ struct Compiler
         // this does not optimize for tables such as: { data = 43, data = function() end, data = 9}
         // in this case, we know that data = 9 should be the element, so we can just skip the rest
         InsertionOrderedMap<int32_t, int32_t> lastKeyVal;
-        // Optimization: when all items are record fields, use template tables to compile expression
-        if (arraySize == 0 && indexSize == 0 && hashSize == recordSize && recordSize >= 1 && recordSize <= BytecodeBuilder::TableShape::kMaxLength)
+        // Optimization: when all keys are literal strings, use template tables to compile expression
+        if (arraySize == 0 && indexSize == 0 && (hashSize == recordSize || stringKeys) && hashSize <= BytecodeBuilder::TableShape::kMaxLength)
         {
-            BytecodeBuilder::TableShape shape;
-
             for (size_t i = 0; i < expr->items.size; ++i)
             {
                 const AstExprTable::Item& item = expr->items.data[i];
-                LUAU_ASSERT(item.kind == AstExprTable::Item::Kind::Record);
 
                 AstExprConstantString* ckey = item.key->as<AstExprConstantString>();
                 LUAU_ASSERT(ckey);
@@ -2980,6 +3032,13 @@ struct Compiler
                 lastKeyVal[keyCid] = valueCid;
             }
 
+            if (stringKeys && lastKeyVal.size() != hashSize)
+                lastKeyVal.clear();
+        }
+
+        if (lastKeyVal.size() > 0)
+        {
+            BytecodeBuilder::TableShape shape;
             for (auto& [keyCid, valueCid] : lastKeyVal)
             {
                 LUAU_ASSERT(shape.length < BytecodeBuilder::TableShape::kMaxLength);
@@ -3044,7 +3103,9 @@ struct Compiler
             bytecode.emitAux(arrayAllocation);
         }
 
-        unsigned int arrayChunkSize = std::min(16u, arraySize);
+        bool sequential =
+            FFlag::LuauCompileSequentialTableIndices && hashSize == 0 && indexSize > 1 && canBatchTableValues(expr, std::min(16u, indexSize));
+        unsigned int arrayChunkSize = std::min(16u, sequential ? indexSize : arraySize);
         uint8_t arrayChunkReg = allocReg(expr, arrayChunkSize);
         unsigned int arrayChunkCurrent = 0;
 
@@ -3055,7 +3116,7 @@ struct Compiler
         {
             const AstExprTable::Item& item = expr->items.data[i];
 
-            AstExpr* key = item.key;
+            AstExpr* key = sequential ? nullptr : item.key;
             AstExpr* value = item.value;
 
             if (lastKeyVal.size() > 0 && key && key->is<AstExprConstantString>())
@@ -3107,7 +3168,7 @@ struct Compiler
             {
                 uint8_t temp = uint8_t(arrayChunkReg + arrayChunkCurrent);
 
-                if (i + 1 == expr->items.size)
+                if (i + 1 == expr->items.size && !item.key)
                     multRet = compileExprTempMultRet(value, temp);
                 else
                     compileExprTempTop(value, temp);
